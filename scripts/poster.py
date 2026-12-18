@@ -31,7 +31,9 @@ REPO = os.path.dirname(HERE)
 TZ = pytz.timezone("America/Toronto")
 
 FB_WINDOW_DAYS = 27  # stay one day inside FB's ~28-day cap to be safe
-IG_GRACE_MINUTES = 180  # if a run was missed, still publish up to 3h late rather than skip
+# No upper bound on how late an IG post can be: if a run was ever missed
+# (secrets not yet set, workflow paused, etc.) this always catches up on the
+# next run rather than silently skipping it. state.json prevents double-posts.
 
 
 def load_state():
@@ -72,7 +74,7 @@ def main():
                     errors.append(f"fb idx {idx}: {e}")
 
         elif entry["plat"] == "ig" and idx not in ig_done:
-            if now_toronto - dt.timedelta(minutes=IG_GRACE_MINUTES) <= target <= now_toronto:
+            if target <= now_toronto:
                 try:
                     print(f"Publishing ig idx {idx} ({entry['date']} {entry['time']})")
                     ig_post.publish_to_ig(entry, env)
