@@ -145,23 +145,21 @@ def _wait_for_container_finished(container_id, env):
 
 
 def _try_publish(container_id, env):
-    """Attempt media_publish on an already-FINISHED container, retrying with
-    backoff on Meta's generic/internal server errors (these are seen even
-    though the container finished processing fine, and the error's own
-    user-facing message says to try again later)."""
+    """Single media_publish attempt on an already-FINISHED container. No
+    in-process retry loop here: the GitHub Actions cron itself re-runs every
+    15 minutes, and poster.py's own backoff tracking is what spaces out
+    repeated attempts on a persistently-failing entry -- looping for minutes
+    inside a single run just makes every cron invocation slow and hammers
+    Meta's API repeatedly in a short window."""
     ig_id = env["IG_BUSINESS_ACCOUNT_ID"]
     token = env["FB_PAGE_ACCESS_TOKEN"]
     api_version = env["GRAPH_API_VERSION"]
     publish_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media_publish"
-    pub = {}
-    for attempt in range(6):
-        pub = requests.post(
-            publish_url, data={"access_token": token, "creation_id": container_id}, timeout=60
-        ).json()
-        if "error" not in pub:
-            return pub, None
-        if attempt < 5:
-            time.sleep(15 * (attempt + 1))
+    pub = requests.post(
+        publish_url, data={"access_token": token, "creation_id": container_id}, timeout=60
+    ).json()
+    if "error" not in pub:
+        return pub, None
     return None, pub
 
 
@@ -169,22 +167,15 @@ def publish_to_ig(entry, env):
     if entry["plat"] != "ig":
         raise ValueError(f"Not an ig entry: {entry}")
 
-    last_error = None
-    # Full-attempt retry: on a persistent media_publish error, Meta's own
-    # infra sometimes needs several minutes and/or a brand-new container
-    # before it clears, so recreate the container from scratch between
-    # attempts rather than only retrying the publish call on the same one.
-    for full_attempt in range(3):
-        container_id = _make_ig_container(entry, env)
-        _wait_for_container_finished(container_id, env)
-        pub, err = _try_publish(container_id, env)
-        if err is None:
-            return pub
-        last_error = err
-        if full_attempt < 2:
-            time.sleep(120 * (full_attempt + 1))
-
-    raise RuntimeError(f"IG publish error after retries: {json.dumps(last_error)}")
+    # One container, one publish attempt per call. poster.py's state.json
+    # backoff tracking handles spacing out repeated attempts across cron
+    # runs for an entry that keeps failing.
+    container_id = _make_ig_container(entry, env)
+    _wait_for_container_finished(container_id, env)
+    pub, err = _try_publish(container_id, env)
+    if err is not None:
+        raise RuntimeError(f"IG publish error: {json.dumps(err)}")
+    return pub
 
 
 def main():
