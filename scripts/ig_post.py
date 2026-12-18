@@ -17,12 +17,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
 
-def host_file_on_fb(file_path, env, is_video):
+def host_photo_on_fb(file_path, env):
+    """Photos: host an unpublished copy on the FB Page and use its CDN URL.
+    (This path works fine — only IG video reels needed the resumable-upload
+    rework below.)"""
     page_id = env["FB_PAGE_ID"]
     token = env["FB_PAGE_ACCESS_TOKEN"]
     api_version = env["GRAPH_API_VERSION"]
-    edge = "videos" if is_video else "photos"
-    url = f"https://graph.facebook.com/{api_version}/{page_id}/{edge}"
+    url = f"https://graph.facebook.com/{api_version}/{page_id}/photos"
     data = {"access_token": token, "published": "false"}
     with open(file_path, "rb") as fh:
         resp = requests.post(url, data=data, files={"source": fh}, timeout=180)
@@ -31,38 +33,71 @@ def host_file_on_fb(file_path, env, is_video):
         raise RuntimeError(f"Failed hosting {file_path} on FB: {json.dumps(result)}")
     media_id = result["id"]
 
-    if is_video:
-        # FB processes uploaded videos asynchronously; the "source" URL isn't
-        # populated until processing finishes. Poll video_status until ready.
-        info = {}
-        for _ in range(24):  # up to ~2 minutes
-            info = requests.get(
-                f"https://graph.facebook.com/{api_version}/{media_id}",
-                params={"access_token": token, "fields": "source,status"},
-                timeout=60,
-            ).json()
-            video_status = (info.get("status") or {}).get("video_status")
-            if info.get("source"):
-                break
-            if video_status == "error":
-                raise RuntimeError(f"FB video processing failed: {info}")
-            time.sleep(5)
-        public_url = info.get("source")
-        # FB's CDN URL is marked "ready" internally slightly before it's
-        # reliably fetchable by IG's own external downloader. A short grace
-        # period avoids spurious "Media upload has failed" (2207076) errors.
-        time.sleep(10)
-    else:
-        info = requests.get(
-            f"https://graph.facebook.com/{api_version}/{media_id}",
-            params={"access_token": token, "fields": "images"},
-            timeout=60,
-        ).json()
-        images = info.get("images", [])
-        public_url = images[0]["source"] if images else None
+    info = requests.get(
+        f"https://graph.facebook.com/{api_version}/{media_id}",
+        params={"access_token": token, "fields": "images"},
+        timeout=60,
+    ).json()
+    images = info.get("images", [])
+    public_url = images[0]["source"] if images else None
     if not public_url:
-        raise RuntimeError(f"Could not obtain public URL for hosted media: {info}")
+        raise RuntimeError(f"Could not obtain public URL for hosted photo: {info}")
     return public_url
+
+
+def create_ig_video_container_resumable(file_path, caption, env):
+    """Upload a Reel directly to Instagram via the resumable-upload protocol,
+    instead of hosting it on an externally-fetchable URL first. This avoids
+    the FB-CDN-propagation race that caused intermittent/persistent
+    "Media upload has failed" (error 2207076) errors with the video_url
+    approach."""
+    ig_id = env["IG_BUSINESS_ACCOUNT_ID"]
+    token = env["FB_PAGE_ACCESS_TOKEN"]
+    api_version = env["GRAPH_API_VERSION"]
+    file_size = os.path.getsize(file_path)
+
+    # Step 1: create the container with upload_type=resumable — returns an
+    # upload URI instead of expecting a video_url.
+    init_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media"
+    init_resp = requests.post(
+        init_url,
+        data={
+            "access_token": token,
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+        },
+        timeout=60,
+    ).json()
+    if "error" in init_resp:
+        raise RuntimeError(f"IG resumable container init error: {json.dumps(init_resp)}")
+    container_id = init_resp["id"]
+    upload_uri = init_resp.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{api_version}/{container_id}"
+
+    # Step 2: upload the raw video bytes to that URI.
+    with open(file_path, "rb") as fh:
+        video_bytes = fh.read()
+    upload_resp = requests.post(
+        upload_uri,
+        headers={
+            "Authorization": f"OAuth {token}",
+            "offset": "0",
+            "file_size": str(file_size),
+            "Content-Type": "application/octet-stream",
+        },
+        data=video_bytes,
+        timeout=300,
+    )
+    try:
+        upload_json = upload_resp.json()
+    except ValueError:
+        upload_json = {}
+    if upload_resp.status_code != 200 or upload_json.get("success") is False:
+        raise RuntimeError(
+            f"IG resumable upload failed: status={upload_resp.status_code} body={upload_resp.text[:500]}"
+        )
+
+    return container_id
 
 
 def publish_to_ig(entry, env):
@@ -76,51 +111,36 @@ def publish_to_ig(entry, env):
     caption = entry["caption"]
     is_video = file_path.lower().endswith((".mp4", ".mov", ".m4v"))
 
-    public_url = host_file_on_fb(file_path, env, is_video)
-
-    media_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media"
-    status_url_base = f"https://graph.facebook.com/{api_version}"
-
-    last_error = None
-    for attempt in range(3):
-        data = {"access_token": token, "caption": caption}
-        if is_video:
-            data["media_type"] = "REELS"
-            data["video_url"] = public_url
-        else:
-            data["image_url"] = public_url
-
-        resp = requests.post(media_url, data=data, timeout=120).json()
+    if is_video:
+        container_id = create_ig_video_container_resumable(file_path, caption, env)
+    else:
+        public_url = host_photo_on_fb(file_path, env)
+        media_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media"
+        resp = requests.post(
+            media_url,
+            data={"access_token": token, "caption": caption, "image_url": public_url},
+            timeout=120,
+        ).json()
         if "error" in resp:
             raise RuntimeError(f"IG media container error: {json.dumps(resp)}")
         container_id = resp["id"]
 
-        status_url = f"{status_url_base}/{container_id}"
-        status = {}
-        for _ in range(60):
-            status = requests.get(
-                status_url,
-                params={"access_token": token, "fields": "status_code,status"},
-                timeout=30,
-            ).json()
-            code = status.get("status_code")
-            if code == "FINISHED":
-                break
-            if code == "ERROR":
-                last_error = status
-                break
-            time.sleep(5)
-        else:
-            raise RuntimeError(f"IG container never finished processing: {status}")
-
-        if status.get("status_code") == "FINISHED":
-            last_error = None
+    status_url = f"https://graph.facebook.com/{api_version}/{container_id}"
+    status = {}
+    for _ in range(60):
+        status = requests.get(
+            status_url,
+            params={"access_token": token, "fields": "status_code,status"},
+            timeout=30,
+        ).json()
+        code = status.get("status_code")
+        if code == "FINISHED":
             break
-        # Transient download-race failure (2207076 and similar) — back off
-        # and retry with a fresh container before giving up.
-        time.sleep(15)
-    if last_error is not None:
-        raise RuntimeError(f"IG container processing failed after retries: {last_error}")
+        if code == "ERROR":
+            raise RuntimeError(f"IG container processing failed: {status}")
+        time.sleep(5)
+    else:
+        raise RuntimeError(f"IG container never finished processing: {status}")
 
     publish_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media_publish"
     pub = requests.post(
