@@ -31,15 +31,29 @@ def host_file_on_fb(file_path, env, is_video):
         raise RuntimeError(f"Failed hosting {file_path} on FB: {json.dumps(result)}")
     media_id = result["id"]
 
-    fields = "source" if is_video else "images"
-    info = requests.get(
-        f"https://graph.facebook.com/{api_version}/{media_id}",
-        params={"access_token": token, "fields": fields},
-        timeout=60,
-    ).json()
     if is_video:
+        # FB processes uploaded videos asynchronously; the "source" URL isn't
+        # populated until processing finishes. Poll video_status until ready.
+        info = {}
+        for _ in range(24):  # up to ~2 minutes
+            info = requests.get(
+                f"https://graph.facebook.com/{api_version}/{media_id}",
+                params={"access_token": token, "fields": "source,status"},
+                timeout=60,
+            ).json()
+            video_status = (info.get("status") or {}).get("video_status")
+            if info.get("source"):
+                break
+            if video_status == "error":
+                raise RuntimeError(f"FB video processing failed: {info}")
+            time.sleep(5)
         public_url = info.get("source")
     else:
+        info = requests.get(
+            f"https://graph.facebook.com/{api_version}/{media_id}",
+            params={"access_token": token, "fields": "images"},
+            timeout=60,
+        ).json()
         images = info.get("images", [])
         public_url = images[0]["source"] if images else None
     if not public_url:

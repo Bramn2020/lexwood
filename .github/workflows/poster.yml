@@ -28,20 +28,6 @@ jobs:
       - name: Install dependencies
         run: pip install requests pytz
 
-      - name: Debug secret fingerprint (no secret values printed)
-        env:
-          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
-          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
-          IG_BUSINESS_ACCOUNT_ID: ${{ secrets.IG_BUSINESS_ACCOUNT_ID }}
-          GRAPH_API_VERSION: ${{ secrets.GRAPH_API_VERSION }}
-        run: |
-          python3 -c "
-          import hashlib, os
-          for k in ['FB_PAGE_ACCESS_TOKEN','FB_PAGE_ID','IG_BUSINESS_ACCOUNT_ID','GRAPH_API_VERSION']:
-              v = os.environ.get(k, '')
-              print(k, 'len=', len(v), 'sha256=', hashlib.sha256(v.encode()).hexdigest()[:16])
-          "
-
       - name: Run poster
         working-directory: scripts
         env:
