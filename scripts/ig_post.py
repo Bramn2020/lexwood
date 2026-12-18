@@ -100,10 +100,8 @@ def create_ig_video_container_resumable(file_path, caption, env):
     return container_id
 
 
-def publish_to_ig(entry, env):
-    if entry["plat"] != "ig":
-        raise ValueError(f"Not an ig entry: {entry}")
-
+def _make_ig_container(entry, env):
+    """Create a fresh IG media container (video or photo) and return its id."""
     ig_id = env["IG_BUSINESS_ACCOUNT_ID"]
     token = env["FB_PAGE_ACCESS_TOKEN"]
     api_version = env["GRAPH_API_VERSION"]
@@ -112,19 +110,23 @@ def publish_to_ig(entry, env):
     is_video = file_path.lower().endswith((".mp4", ".mov", ".m4v"))
 
     if is_video:
-        container_id = create_ig_video_container_resumable(file_path, caption, env)
-    else:
-        public_url = host_photo_on_fb(file_path, env)
-        media_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media"
-        resp = requests.post(
-            media_url,
-            data={"access_token": token, "caption": caption, "image_url": public_url},
-            timeout=120,
-        ).json()
-        if "error" in resp:
-            raise RuntimeError(f"IG media container error: {json.dumps(resp)}")
-        container_id = resp["id"]
+        return create_ig_video_container_resumable(file_path, caption, env)
 
+    public_url = host_photo_on_fb(file_path, env)
+    media_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media"
+    resp = requests.post(
+        media_url,
+        data={"access_token": token, "caption": caption, "image_url": public_url},
+        timeout=120,
+    ).json()
+    if "error" in resp:
+        raise RuntimeError(f"IG media container error: {json.dumps(resp)}")
+    return resp["id"]
+
+
+def _wait_for_container_finished(container_id, env):
+    token = env["FB_PAGE_ACCESS_TOKEN"]
+    api_version = env["GRAPH_API_VERSION"]
     status_url = f"https://graph.facebook.com/{api_version}/{container_id}"
     status = {}
     for _ in range(60):
@@ -135,31 +137,54 @@ def publish_to_ig(entry, env):
         ).json()
         code = status.get("status_code")
         if code == "FINISHED":
-            break
+            return
         if code == "ERROR":
             raise RuntimeError(f"IG container processing failed: {status}")
         time.sleep(5)
-    else:
-        raise RuntimeError(f"IG container never finished processing: {status}")
+    raise RuntimeError(f"IG container never finished processing: {status}")
 
+
+def _try_publish(container_id, env):
+    """Attempt media_publish on an already-FINISHED container, retrying with
+    backoff on Meta's generic/internal server errors (these are seen even
+    though the container finished processing fine, and the error's own
+    user-facing message says to try again later)."""
+    ig_id = env["IG_BUSINESS_ACCOUNT_ID"]
+    token = env["FB_PAGE_ACCESS_TOKEN"]
+    api_version = env["GRAPH_API_VERSION"]
     publish_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media_publish"
     pub = {}
-    last_publish_error = None
-    for attempt in range(4):
+    for attempt in range(6):
         pub = requests.post(
             publish_url, data={"access_token": token, "creation_id": container_id}, timeout=60
         ).json()
         if "error" not in pub:
-            last_publish_error = None
-            break
-        last_publish_error = pub
-        # Meta sometimes returns a generic/internal server error on publish
-        # even though the container finished processing fine; it is worth
-        # a few retries with backoff before giving up.
-        time.sleep(10 * (attempt + 1))
-    if last_publish_error is not None:
-        raise RuntimeError(f"IG publish error after retries: {json.dumps(last_publish_error)}")
-    return pub
+            return pub, None
+        if attempt < 5:
+            time.sleep(15 * (attempt + 1))
+    return None, pub
+
+
+def publish_to_ig(entry, env):
+    if entry["plat"] != "ig":
+        raise ValueError(f"Not an ig entry: {entry}")
+
+    last_error = None
+    # Full-attempt retry: on a persistent media_publish error, Meta's own
+    # infra sometimes needs several minutes and/or a brand-new container
+    # before it clears, so recreate the container from scratch between
+    # attempts rather than only retrying the publish call on the same one.
+    for full_attempt in range(3):
+        container_id = _make_ig_container(entry, env)
+        _wait_for_container_finished(container_id, env)
+        pub, err = _try_publish(container_id, env)
+        if err is None:
+            return pub
+        last_error = err
+        if full_attempt < 2:
+            time.sleep(120 * (full_attempt + 1))
+
+    raise RuntimeError(f"IG publish error after retries: {json.dumps(last_error)}")
 
 
 def main():
