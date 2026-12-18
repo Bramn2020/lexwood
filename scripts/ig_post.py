@@ -143,11 +143,22 @@ def publish_to_ig(entry, env):
         raise RuntimeError(f"IG container never finished processing: {status}")
 
     publish_url = f"https://graph.facebook.com/{api_version}/{ig_id}/media_publish"
-    pub = requests.post(
-        publish_url, data={"access_token": token, "creation_id": container_id}, timeout=60
-    ).json()
-    if "error" in pub:
-        raise RuntimeError(f"IG publish error: {json.dumps(pub)}")
+    pub = {}
+    last_publish_error = None
+    for attempt in range(4):
+        pub = requests.post(
+            publish_url, data={"access_token": token, "creation_id": container_id}, timeout=60
+        ).json()
+        if "error" not in pub:
+            last_publish_error = None
+            break
+        last_publish_error = pub
+        # Meta sometimes returns a generic/internal server error on publish
+        # even though the container finished processing fine; it is worth
+        # a few retries with backoff before giving up.
+        time.sleep(10 * (attempt + 1))
+    if last_publish_error is not None:
+        raise RuntimeError(f"IG publish error after retries: {json.dumps(last_publish_error)}")
     return pub
 
 
